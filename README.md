@@ -1,5 +1,7 @@
 # FEC_Analysis
 
+**[Open in the browser](https://zack7891.github.io/FEC_Analysis/)**
+
 Analysis of 2020 US federal election contribution and results data (FEC).
 
 ## What's here
