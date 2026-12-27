@@ -1,0 +1,18 @@
+name: Get FEC data
+on:
+  workflow_dispatch:
+  push:
+    paths: ["scripts/get_data.py", ".github/workflows/get-data.yml"]
+permissions:
+  contents: write
+jobs:
+  get:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/get_data.py
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898269+github-actions[bot]@users.noreply.github.com"
+          git add data
+          git diff --cached --quiet || { git commit -m "Add FEC source data"; git push; }
