@@ -8,13 +8,11 @@ Analysis of 2020 US federal election contribution and results data (FEC).
 
 - `docs/FEC Analysis.Rmd`: R Markdown source (tidyverse, caret, plotly, readxl).
 - `docs/index.html`: the rendered "FEC Analysis" page.
-- `docs/FEC Analysis.nb.html`: the R Markdown notebook output.
 - `index.html`: an earlier export titled "Fin Analysis Notebook".
 
-## How to run
+- `data/`: the two public FEC files the notebook reads.
+- `site/`, `scripts/`: page header and footer, plus the download and build scripts.
 
-The page is static: open `docs/index.html` in a browser. No code runs.
+## Rebuild the page
 
-The source Rmd is not run in this repo. It reads `candidate_summary_2020.csv` and `federalelections2020.xlsx` from a local Downloads folder, and neither file is included. To knit it, place both files where the `read.csv2()` and `read_excel()` calls expect them (or edit those paths) and run `rmarkdown::render("docs/FEC Analysis.Rmd")`.
-
-What was verified: the R code in the Rmd extracts with `knitr::purl` and parses without syntax errors (R 4.3.3).
+`python3 scripts/get_data.py` downloads the two public FEC files into `data/` (street addresses are removed). `Rscript scripts/render.R` knits the notebook into `docs/index.html`.

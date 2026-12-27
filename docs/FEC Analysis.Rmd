@@ -1,5 +1,5 @@
 ---
-title: "FEC Analysis"
+title: "Federal Election Contributions"
 output:
   html_document:
     df_print: paged
@@ -37,7 +37,7 @@ party_dictionary <- data.frame(
 ```
 
 ```{r}
-cand_data <-  read.csv2(file = "C:/Users/18137/Downloads/candidate_summary_2020.csv", sep = "," , )
+cand_data <-  read.csv2(file = "../data/candidate_summary_2020.csv", sep = "," , )
 cand_data$Total_Contribution <- as.numeric(cand_data$Total_Contribution)
 cand_data$Total_Receipt <- as.numeric(cand_data$Total_Receipt)
 
@@ -47,86 +47,85 @@ cand_data <- cand_data %>%
   select(-Cand_Party_Affiliation) %>%
   rename(Cand_Party_Affiliation = Label)
 
-election_results <- read_excel("C:/Users/18137/Downloads/federalelections2020.xlsx")
-
-senate_results <- read_excel("C:/Users/18137/Downloads/federalelections2020.xlsx", sheet = "12. US Senate Results by State")
-house_results <- read_excel("C:/Users/18137/Downloads/federalelections2020.xlsx", sheet = "13. US House Results by State")
-pres_primary_results <- read_excel("C:/Users/18137/Downloads/federalelections2020.xlsx", sheet = "9. 2020 Pres General Results")
+# Read as text because the vote columns mix numbers with notes such as "Unopposed"
+senate_results <- read_excel("../data/federalelections2020.xlsx", sheet = "12. US Senate Results by State", col_types = "text")
+house_results <- read_excel("../data/federalelections2020.xlsx", sheet = "13. US House Results by State", col_types = "text")
 ```
 
-```{r}
-senate_results <- senate_results %>%
-  mutate(Win_Lose = as.numeric('GE Winner Indicator' == "W"))
+## Does money predict who wins?
 
-house_results <- house_results %>%
-  mutate(Win_Lose = as.numeric('GE Winner Indicator' == "W"))
-
-pres_primary_results <- pres_primary_results %>%
-  mutate(Win_Lose = as.numeric('Winner_Indicator' == "W"))
-```
+This part covers House and Senate candidates on the November 2020 ballot. The results file can list a candidate several times (primary, general, extra party lines), so it is reduced to one row each before joining the finance records.
 
 ```{r}
+ballot <- bind_rows(House = house_results, Senate = senate_results, .id = "Chamber") %>%
+  filter(str_detect(`FEC ID`, "^[HS][0-9]")) %>%
+  group_by(Chamber, Cand_Id = `FEC ID`) %>%
+  summarise(
+    On_Ballot = any(str_detect(coalesce(`GENERAL VOTES`, ""), "[0-9]|Unopposed")),
+    Win_Lose = as.integer(any(str_starts(coalesce(`GE WINNER INDICATOR`, ""), "W"))),
+    .groups = "drop"
+  ) %>%
+  filter(On_Ballot)
+
+races <- ballot %>%
+  inner_join(cand_data, by = "Cand_Id") %>%
+  filter(Total_Contribution > 0, Cand_Incumbent_Challenger_Open_Seat != "") %>%
+  mutate(
+    Result = if_else(Win_Lose == 1, "Won", "Lost"),
+    Seat = factor(str_to_title(Cand_Incumbent_Challenger_Open_Seat), levels = c("Challenger", "Open", "Incumbent"))
+  )
+
+races %>%
+  group_by(Seat, Result) %>%
+  summarise(Candidates = n(), Median_Contributions = dollar(median(Total_Contribution)), .groups = "drop")
+
 cand_data <- cand_data %>% group_by(Cand_Party_Affiliation) %>% filter(Total_Receipt > 0)
-
-
-all_election_results <- bind_rows(senate_results, house_results, pres_primary_results)
-
-final_data <- cand_data %>%
-  left_join(all_election_results, by = c("Cand_Id" = "FEC ID"))
-
-
-final_data$Win_Lose[is.na(final_data$Win_Lose)] <- 0
-head(final_data)
-
-merged_data <- final_data %>%
-  mutate(Total_Contribution = if_else(is.na(Total_Contribution), median(Total_Contribution, na.rm = TRUE), Total_Contribution))
-
-summary(merged_data)
-
-
 ```
 
 ```{r}
-# Ensure Win_Lose is a factor for logistic regression
-merged_data$Win_Lose <- as.factor(merged_data$Win_Lose)
+ggplot(races, aes(Total_Contribution, Seat, colour = Result)) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.25, dodge.width = 0.7), alpha = 0.45, size = 1.6) +
+  scale_x_log10(labels = label_dollar(scale_cut = cut_short_scale())) +
+  scale_colour_manual(values = c(Lost = "#e2673f", Won = "#168a55")) +
+  labs(title = "Contributions and results, 2020 House and Senate", x = "Total contributions (log scale)", y = NULL, colour = NULL) +
+  theme_minimal(base_size = 13)
+```
 
-# Fit the model
-model <- glm(Win_Lose ~ Total_Contribution, data = merged_data, family = binomial(),control = glm.control(maxit = 10000))
+The models learn from 80% of candidates and are scored on the 20% they have not seen. The baseline guesses that everyone loses.
 
-# Check the summary
-summary(model)
+```{r}
+set.seed(123)
+in_train <- createDataPartition(factor(races$Win_Lose), p = 0.8, list = FALSE)
+train_data <- races[in_train, ]
+test_data <- races[-in_train, ]
+
+money <- glm(Win_Lose ~ log10(Total_Contribution), data = train_data, family = binomial())
+money_seat <- glm(Win_Lose ~ log10(Total_Contribution) + Seat, data = train_data, family = binomial())
+
+score <- function(model) {
+  predicted <- as.integer(predict(model, test_data, type = "response") > 0.5)
+  c(Accuracy = mean(predicted == test_data$Win_Lose),
+    Winners_Found = mean(predicted[test_data$Win_Lose == 1]),
+    Losers_Found = mean(1 - predicted[test_data$Win_Lose == 0]))
+}
+
+results <- rbind(
+  "Guess everyone loses" = c(mean(test_data$Win_Lose == 0), 0, 1),
+  "Contributions only" = score(money),
+  "Contributions and seat type" = score(money_seat)
+)
+data.frame(Model = rownames(results), apply(results, 2, percent, accuracy = 0.1), row.names = NULL)
 ```
 
 ```{r}
-set.seed(123)  # for reproducibility
-training_samples <- createDataPartition(merged_data$Win_Lose, p = 0.8, list = FALSE)
-
-train_data <- merged_data[training_samples, ]
-test_data <- merged_data[-training_samples, ]
-
-# Predict on test set
-predictions <- predict(model, test_data, type = "response")
-predicted_class <- if_else(predictions > 0.5, 1, 0)
-
-# Adjusting the sampling method to ensure stratification
-training_samples <- createDataPartition(merged_data$Win_Lose, p = 0.8, list = TRUE, times = 1)
-
-train_data <- merged_data[training_samples[[1]], ]
-test_data <- merged_data[-training_samples[[1]], ]
-
-test_data$Win_Lose <- factor(test_data$Win_Lose, levels = c("0", "1"))
-
-# Ensure predicted_class is a factor with both levels
-predicted_class <- factor(predicted_class, levels = c("0", "1"))
-
-confusionMatrix(predicted_class, test_data$Win_Lose)
-
-# Calculate accuracy or other performance metrics
-accuracy <- sum(predicted_class == test_data$Win_Lose) / nrow(test_data)
-print(paste("Accuracy:", accuracy))
-
+summary(money_seat)
 ```
 
+**What this shows.** On candidates the model had not seen, contributions alone picked the right result `r percent(results[2, 1], 0.1)` of the time, compared with `r percent(results[1, 1], 0.1)` for guessing. Adding whether the candidate was an incumbent, a challenger or running for an open seat raised that to `r percent(results[3, 1], 0.1)`. Incumbents won `r sum(races$Seat == "Incumbent" & races$Win_Lose == 1)` of `r sum(races$Seat == "Incumbent")` races.
+
+**What it does not show.** Money and winning go together, but this does not prove that money causes wins. Donors also give to candidates who already look likely to win. `r nrow(ballot) - nrow(races)` of the `r comma(nrow(ballot))` candidates on the ballot are left out, mostly because they have no recorded contributions. That includes `r sum(ballot$Win_Lose) - sum(races$Win_Lose)` winners.
+
+## Where the money came from
 
 ```{r}
 conTotal <- cand_data$Total_Contribution 
@@ -174,7 +173,7 @@ receipt_data <- cand_data %>%
     filter(Total_Receipt > 0) %>%  
     ggplot(aes(x = Cand_Party_Affiliation, y = Total_Receipt, fill = Cand_Party_Affiliation)) +
     geom_bar(stat = "identity") +
-    scale_fill_viridis(discrete = TRUE, option = "M") +
+    scale_fill_viridis(discrete = TRUE, option = "D") +
     scale_y_log10(labels = label_dollar(scale = 1)) +
     labs(x = "Party Affiliation",
          y = "Log of Total Receipts (Dollars)",
