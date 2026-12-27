@@ -2,230 +2,327 @@
 title: "Federal Election Contributions"
 output:
   html_document:
-    df_print: paged
+    df_print: default
 ---
 
-
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 4.8, fig.height = 4, dpi = 220, out.width = "100%")
+```
 
 ```{r}
-
-library(tidyverse)  # For data manipulation and visualization
-library(readr)      # For reading CSV data
-library(lubridate)  # For date manipulation
-library(caret)      # For creating training and test sets, and modeling
-library(plotly)
-library(ggplot2)
-library(readr)
-library(RColorBrewer)
+library(tidyverse)
 library(readxl)
 library(scales)
-library(hexbin)
-library(viridis)
+library(plotly)
 
+# Party colours are used only for party; everything else uses the site's purple, green and orange
+party_colours <- c(Democratic = "#2f6fc4", Republican = "#cf3e36", Other = "#8b9197")
+purple <- "#6c5bd4"; green <- "#168a55"; orange <- "#d9622b"; grey <- "#b9bfc4"; ink <- "#0c1512"
 
-```
-
-```{r}
-
-party_dictionary <- data.frame(
-  Original = c("ACE","AKI","AIC","AIP","AMP","APF","AE","CIT","CMD","CMP","COM","CNC","CRV","CON","CST","COU","DCG","DNL","DEM","D/C","DFL","DGR","FED","FLP","FRE","GWP","GRT","GRE","GR","HRP","IDP","IND","IAP","ICD","IGR","IP","IDE","IGD","JCN","JUS","LRU","LBR","LFT","LBL","LIB","LBU","MTP","NDP","NLP","NA","NJC","NPP","NPA","NOP","NNE","N","NON","OE","OTH","PG","PSL","PAF","PFP","PFD","POP","PPY","PCH","PPD","PRO","NAP","PRI","RUP","REF","REP","RES","RTL","SEP","SLP","SUS","SOC","SWP","TX","TWR","TEA","THD","LAB","USP","UST","UN","UC","UNI","UNK","VET","WTP","W"),
-  Label = c("Ace Party","Alaskan Independence Party","American Independent Conservative","American Independent Party","American Party","American People's Freedom Party","Americans Elect","Citizens' Party","Commandments Party","Commonwealth Party of the U.S.","Communist Party","Concerned Citizens Party Of Connecticut","Conservative Party","Constitution Party","Constitutional","Country","D.C. Statehood Green Party","Democratic -Nonpartisan League","Democratic Party","Democratic/Conservative","Democratic-Farmer-Labor","Desert Green Party","Federalist","Freedom Labor Party","Freedom Party","George Wallace Party","Grassroots","Green Party","Green-Rainbow","Human Rights Party","Independence Party","Independent","Independent American Party","Independent Conservative Democratic","Independent Green","Independent Party","Independent Party of Delaware","Industrial Government Party","Jewish/Christian National","Justice Party","La Raza Unida","Labor Party","Less Federal Taxes","Liberal Party","Libertarian Party","Liberty Union Party","Mountain Party","National Democratic Party","Natural Law Party","New Alliance","New Jersey Conservative Party","New Progressive Party","No Party Affiliation","No Party Preference","None","Nonpartisan","Non-Party","One Earth Party","Other","Pacific Green","Party for Socialism and Liberation","Peace And Freedom","Peace And Freedom Party","Peace Freedom Party","People Over Politics","People's Party","Personal Choice Party","Popular Democratic Party","Progressive Party","Prohibition Party","Puerto Rican Independence Party","Raza Unida Party","Reform Party","Republican Party","Resource Party","Right To Life","Socialist Equality Party","Socialist Labor Party","Socialist Party","Socialist Party U.S.A.","Socialist Workers Party","Taxpayers","Taxpayers Without Representation","Tea Party","Theo-Democratic","U.S. Labor Party","U.S. People's Party","U.S. Taxpayers Party","Unaffiliated","United Citizen","United Party","Unknown","Veterans Party","We the People","Write-In")
+theme_set(
+  theme_minimal(base_size = 12.5) +
+    theme(plot.title = element_text(face = "bold", size = 14.5), plot.title.position = "plot",
+          plot.subtitle = element_text(colour = "#535f5a", margin = margin(b = 12)),
+          plot.caption = element_text(colour = "#535f5a", hjust = 0), plot.caption.position = "plot",
+          panel.grid.minor = element_blank(), legend.position = "top", legend.justification = "left")
 )
-
-
-
+money <- function(x) case_when(x >= 1e6 ~ sprintf("$%.1f million", x / 1e6), x >= 1e3 ~ sprintf("$%.0fK", x / 1e3), TRUE ~ sprintf("$%.0f", x))
+pct <- function(x, digits = 0) paste0(formatC(100 * x, format = "f", digits = digits), "%")
 ```
 
 ```{r}
-cand_data <-  read.csv2(file = "../data/candidate_summary_2020.csv", sep = "," , )
-cand_data$Total_Contribution <- as.numeric(cand_data$Total_Contribution)
-cand_data$Total_Receipt <- as.numeric(cand_data$Total_Receipt)
-
-cand_data <- cand_data %>%
-  left_join(party_dictionary, by = c("Cand_Party_Affiliation" = "Original")) %>%
-  # Optionally, you might want to remove the original column and rename the new one
-  select(-Cand_Party_Affiliation) %>%
-  rename(Cand_Party_Affiliation = Label)
-
-# Read as text because the vote columns mix numbers with notes such as "Unopposed"
-senate_results <- read_excel("../data/federalelections2020.xlsx", sheet = "12. US Senate Results by State", col_types = "text")
-house_results <- read_excel("../data/federalelections2020.xlsx", sheet = "13. US House Results by State", col_types = "text")
-```
-
-## Does money predict who wins?
-
-This part covers House and Senate candidates on the November 2020 ballot. The results file can list a candidate several times (primary, general, extra party lines), so it is reduced to one row each before joining the finance records.
-
-```{r}
-ballot <- bind_rows(House = house_results, Senate = senate_results, .id = "Chamber") %>%
-  filter(str_detect(`FEC ID`, "^[HS][0-9]")) %>%
-  group_by(Chamber, Cand_Id = `FEC ID`) %>%
-  summarise(
-    On_Ballot = any(str_detect(coalesce(`GENERAL VOTES`, ""), "[0-9]|Unopposed")),
-    Win_Lose = as.integer(any(str_starts(coalesce(`GE WINNER INDICATOR`, ""), "W"))),
-    .groups = "drop"
-  ) %>%
-  filter(On_Ballot)
-
-races <- ballot %>%
-  inner_join(cand_data, by = "Cand_Id") %>%
-  filter(Total_Contribution > 0, Cand_Incumbent_Challenger_Open_Seat != "") %>%
-  mutate(
-    Result = if_else(Win_Lose == 1, "Won", "Lost"),
-    Seat = factor(str_to_title(Cand_Incumbent_Challenger_Open_Seat), levels = c("Challenger", "Open", "Incumbent"))
-  )
-
-races %>%
-  group_by(Seat, Result) %>%
-  summarise(Candidates = n(), Median_Contributions = dollar(median(Total_Contribution)), .groups = "drop")
-
-cand_data <- cand_data %>% group_by(Cand_Party_Affiliation) %>% filter(Total_Receipt > 0)
-```
-
-```{r}
-ggplot(races, aes(Total_Contribution, Seat, colour = Result)) +
-  geom_point(position = position_jitterdodge(jitter.width = 0.25, dodge.width = 0.7), alpha = 0.45, size = 1.6) +
-  scale_x_log10(labels = label_dollar(scale_cut = cut_short_scale())) +
-  scale_colour_manual(values = c(Lost = "#e2673f", Won = "#168a55")) +
-  labs(title = "Contributions and results, 2020 House and Senate", x = "Total contributions (log scale)", y = NULL, colour = NULL) +
-  theme_minimal(base_size = 13)
-```
-
-The models learn from 80% of candidates and are scored on the 20% they have not seen. The baseline guesses that everyone loses.
-
-```{r}
-set.seed(123)
-in_train <- createDataPartition(factor(races$Win_Lose), p = 0.8, list = FALSE)
-train_data <- races[in_train, ]
-test_data <- races[-in_train, ]
-
-money <- glm(Win_Lose ~ log10(Total_Contribution), data = train_data, family = binomial())
-money_seat <- glm(Win_Lose ~ log10(Total_Contribution) + Seat, data = train_data, family = binomial())
-
-score <- function(model) {
-  predicted <- as.integer(predict(model, test_data, type = "response") > 0.5)
-  c(Accuracy = mean(predicted == test_data$Win_Lose),
-    Winners_Found = mean(predicted[test_data$Win_Lose == 1]),
-    Losers_Found = mean(1 - predicted[test_data$Win_Lose == 0]))
+# 1. Election results: one row per candidate on the November 2020 ballot
+read_results <- function(sheet) {
+  read_excel("../data/federalelections2020.xlsx", sheet = sheet, col_types = "text", .name_repair = "unique_quiet") %>%
+    rename_with(~ "Runoff_Votes", starts_with("GE RUNOFF ELECTION VOTES")) %>%
+    transmute(State = `STATE ABBREVIATION`, District = DISTRICT,
+              Cand_Id = str_extract(`FEC ID`, "[HS][0-9][A-Z]{2}[0-9]{5}"),   # some IDs end in stray line breaks
+              Name = str_squish(str_remove_all(`CANDIDATE NAME`, "#")), Party = PARTY,
+              Incumbent = !is.na(`(I) Incumbent Indicator`), Votes = `GENERAL VOTES`, Runoff_Votes,
+              Won = !is.na(`GE WINNER INDICATOR`))
 }
 
-results <- rbind(
-  "Guess everyone loses" = c(mean(test_data$Win_Lose == 0), 0, 1),
-  "Contributions only" = score(money),
-  "Contributions and seat type" = score(money_seat)
-)
-data.frame(Model = rownames(results), apply(results, 2, percent, accuracy = 0.1), row.names = NULL)
+# These four won special elections earlier in 2020, so they were already in office in November.
+# The results file does not mark them as incumbents.
+in_office_by_november <- c("H0CA25162", "H6MD07020", "H0NY27090", "H0WI07101")
+
+ballot <- bind_rows(House = read_results("13. US House Results by State"),
+                    Senate = read_results("12. US Senate Results by State"), .id = "Chamber") %>%
+  filter(!is.na(Cand_Id), !is.na(Votes)) %>%
+  group_by(Chamber, State, District, Cand_Id) %>%       # adds up candidates listed on several party lines
+  summarise(Name = first(Name), Party = paste(unique(Party), collapse = "/"),
+            Votes = sum(suppressWarnings(as.numeric(Votes)), na.rm = TRUE),
+            Runoff_Votes = sum(as.numeric(Runoff_Votes), na.rm = TRUE),
+            Incumbent = any(Incumbent) | first(Cand_Id) %in% in_office_by_november,
+            Won = any(Won), .groups = "drop")
 ```
 
 ```{r}
-summary(money_seat)
+# 2. Finance records from two FEC files, topped up by one record that both files lack
+summary_file <- read_csv("../data/candidate_summary_2020.csv", show_col_types = FALSE, guess_max = 1e5)
+all_file <- read_csv("../data/all_candidates_2020.csv", show_col_types = FALSE, guess_max = 1e5)
+
+finance <- bind_rows(
+  summary_file %>% transmute(Finance_Id = Cand_Id, Raised = Total_Receipt, Spent = Total_Disbursement),
+  all_file %>% filter(!CAND_ID %in% summary_file$Cand_Id) %>%
+    transmute(Finance_Id = CAND_ID, Raised = TTL_RECEIPTS, Spent = TTL_DISB),
+  # Byron Donalds (FL-19): https://projects.propublica.org/itemizer/committee/C00733329/2020
+  tibble(Finance_Id = "H0FL19205", Raised = 3250541, Spent = 2769647)
+)
+
+# Same person, two FEC IDs: the results file uses one and the money sits under the other
+other_id <- c(
+  H0CA25162 = "H0CA25105",  # Mike Garcia
+  H0CA50178 = "H0CA48024",  # Darrell Issa
+  H0CA53115 = "H8CA49074",  # Sara Jacobs
+  S4MI00298 = "S4MI00355",  # Gary Peters
+  S0TN00284 = "S0TN00169",  # Bill Hagerty
+  H0TN07255 = "H8TN07076",  # Mark Green
+  H0GA07232 = "H0GA07273",  # Rich McCormick
+  H0AZ02190 = "H8AZ02201",  # Brandon Martin
+  H0GA01078 = "H0GA01029",  # Joyce Marie Griggs
+  H0OH12211 = "H0OH12229",  # John Stewart
+  H0NY17331 = "H0NY17349",  # Michael Parietti
+  H4NV01187 = "H0NV01268",  # Kamau Bakari
+  S0MI00205 = "S8MI00422"   # Valerie Willis
+)
+
+candidates <- ballot %>%
+  mutate(Finance_Id = coalesce(unname(other_id[Cand_Id]), Cand_Id)) %>%
+  left_join(finance, by = "Finance_Id") %>%
+  mutate(No_Record = is.na(Raised), across(c(Raised, Spent), ~ coalesce(.x, 0))) %>%
+  group_by(Chamber, State, District) %>%
+  mutate(Race = cur_group_id(), Contested = n() > 1, Has_Incumbent = any(Incumbent)) %>%
+  ungroup()
 ```
 
-**What this shows.** On candidates the model had not seen, contributions alone picked the right result `r percent(results[2, 1], 0.1)` of the time, compared with `r percent(results[1, 1], 0.1)` for guessing. Adding whether the candidate was an incumbent, a challenger or running for an open seat raised that to `r percent(results[3, 1], 0.1)`. Incumbents won `r sum(races$Seat == "Incumbent" & races$Win_Lose == 1)` of `r sum(races$Seat == "Incumbent")` races.
+```{r}
+# 3. One row per contested race
+contested <- candidates %>% filter(Contested)
+summarise_races <- function(data, measure) {
+  data %>% mutate(Money = .data[[measure]]) %>%
+    group_by(Race, Chamber, State, District, Has_Incumbent) %>%
+    arrange(desc(Money), .by_group = TRUE) %>%
+    summarise(Leader = first(Name), Leader_Party = first(Party), Leader_Money = first(Money),
+              Leader_Won = first(Won), Leader_Incumbent = first(Incumbent),
+              Second_Money = nth(Money, 2), Winner = Name[Won], Winner_Party = Party[Won],
+              Winner_Money = Money[Won], Winner_Incumbent = Incumbent[Won], .groups = "drop")
+}
+races <- summarise_races(contested, "Raised") %>%
+  mutate(Situation = case_when(!Has_Incumbent ~ "Open seat",
+                               Leader_Incumbent ~ "Incumbent raised more",
+                               TRUE ~ "Challenger raised more"))
+by_spending <- summarise_races(contested, "Spent")
 
-**What it does not show.** Money and winning go together, but this does not prove that money causes wins. Donors also give to candidates who already look likely to win. `r nrow(ballot) - nrow(races)` of the `r comma(nrow(ballot))` candidates on the ballot are left out, mostly because they have no recorded contributions. That includes `r sum(ballot$Win_Lose) - sum(races$Win_Lose)` winners.
+# Stop the build if the data does not add up
+stopifnot(
+  n_distinct(candidates$Race) == 435 + 6 + 35,                      # House seats, non-voting delegates, Senate seats
+  all(candidates %>% count(Race, wt = Won) %>% pull(n) == 1),       # exactly one winner per race
+  all(candidates %>% count(Race, wt = Incumbent) %>% pull(n) <= 1), # at most one incumbent per race
+  !any(candidates$No_Record & candidates$Won)                       # every winner has a finance record
+)
+shared <- inner_join(summary_file, all_file, by = c("Cand_Id" = "CAND_ID"))
+stopifnot(all(abs(shared$Total_Receipt - shared$TTL_RECEIPTS) < 1)) # the two FEC files agree
+
+rate <- function(data) mean(data$Leader_Won)
+situation <- races %>% group_by(Situation) %>% summarise(Races = n(), Leader_Wins = sum(Leader_Won), Share = Leader_Wins / Races)
+sit <- function(name) filter(situation, Situation == name)
+outraised <- races %>% filter(Situation == "Challenger raised more")
+held <- sum(outraised$Winner_Incumbent)
+incumbent_races <- filter(races, Has_Incumbent)
+money_rule <- rate(races)
+incumbent_rule <- mean(if_else(races$Has_Incumbent, races$Winner_Incumbent, races$Leader_Won))
+```
+
+## Did the candidate with more money win?
+
+<div class="fec-answer">
+<p><strong>Usually, yes. But being the incumbent mattered more.</strong></p>
+<p>In 2020 the candidate who raised the most won `r sum(races$Leader_Won)` of `r nrow(races)` contested House and Senate races (`r pct(money_rule)`). Most of those winners were already in office. When a challenger raised more than the incumbent, the incumbent still won `r held` of `r nrow(outraised)` times (`r pct(held / nrow(outraised))`).</p>
+</div>
+
+```{r, fig.height=3.2}
+situation %>%
+  mutate(Label = fct_reorder(paste0(Situation, "\n(", Races, " races)"), Share)) %>%
+  ggplot(aes(Share, Label, fill = Situation)) +
+  geom_col(width = 0.62, show.legend = FALSE) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", colour = ink) +
+  geom_text(aes(label = pct(Share)), hjust = -0.2, fontface = "bold", size = 4.4) +
+  scale_fill_manual(values = c("Incumbent raised more" = green, "Open seat" = purple, "Challenger raised more" = orange)) +
+  scale_x_continuous(labels = label_percent(), limits = c(0, 1.1), breaks = c(0, 0.25, 0.5, 0.75, 1)) +
+  labs(title = "Better-funded challengers usually lost", x = NULL, y = NULL,
+       subtitle = "How often the candidate who raised the most won, 2020") +
+  theme(panel.grid.major.y = element_blank())
+```
+
+Left of the dashed line, the candidate with more money lost more often than they won.
+
+## A small lead in money meant little
+
+```{r}
+lead_size <- races %>%
+  mutate(Times = if_else(Second_Money > 0, Leader_Money / Second_Money, Inf),
+         Lead = cut(Times, c(0, 1.5, 3, 10, Inf), include.lowest = TRUE,
+                    labels = c("Under 1.5x", "1.5x to 3x", "3x to 10x", "Over 10x"))) %>%
+  group_by(Lead) %>% summarise(Races = n(), Wins = sum(Leader_Won), Incumbents = sum(Leader_Incumbent), Share = Wins / Races)
+lead_row <- function(i) lead_size[i, ]
+
+ggplot(lead_size, aes(fct_inorder(paste0(Lead, "\n(", Races, " races)")), Share)) +
+  geom_col(fill = purple, width = 0.62) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", colour = ink) +
+  geom_text(aes(label = pct(Share)), vjust = 1.6, colour = "white", fontface = "bold", size = 4.4) +
+  scale_y_continuous(labels = label_percent(), limits = c(0, 1.1), breaks = c(0, 0.25, 0.5, 0.75, 1)) +
+  labs(title = "Only big money leads were reliable", y = NULL,
+       x = "Size of the money lead",
+       subtitle = "How often the candidate who raised the most won") +
+  theme(panel.grid.major.x = element_blank(), axis.text.x = element_text(size = 9.5))
+```
+
+When the top two were within 1.5 times of each other, the leader won `r lead_row(1)$Wins` of `r lead_row(1)$Races` races. With more than ten times the money, the leader won `r lead_row(4)$Wins` of `r lead_row(4)$Races`. In `r lead_row(4)$Incumbents` of those lopsided races, the leader was already in office.
+
+## Money and votes, race by race
+
+```{r}
+# Democrat against Republican. Runoff votes are used where a runoff decided the race.
+has_party <- function(party, codes) map_lgl(str_split(party, "/"), ~ .x[1] %in% codes || (!.x[1] %in% c("D", "DFL", "R") && any(.x %in% codes)))
+two_party <- contested %>%
+  group_by(Race) %>%
+  mutate(Deciding_Votes = if (any(Runoff_Votes > 0)) Runoff_Votes else Votes) %>%
+  ungroup() %>%
+  mutate(Side = case_when(has_party(Party, c("D", "DFL")) ~ "D", has_party(Party, "R") ~ "R")) %>%
+  filter(!is.na(Side), Deciding_Votes > 0) %>%
+  group_by(Race, Side) %>% slice_max(Deciding_Votes, n = 1, with_ties = FALSE) %>%
+  group_by(Race) %>% filter(n() == 2, any(Won), sum(Raised) > 0) %>% ungroup() %>%
+  select(Race, Chamber, State, District, Side, Name, Raised, Votes = Deciding_Votes, Incumbent, Won) %>%
+  pivot_wider(names_from = Side, values_from = c(Name, Raised, Votes, Incumbent, Won)) %>%
+  mutate(Money_Share = Raised_D / (Raised_D + Raised_R), Vote_Share = Votes_D / (Votes_D + Votes_R),
+         Seat = case_when(Incumbent_D ~ "Democratic incumbent", Incumbent_R ~ "Republican incumbent", TRUE ~ "Open seat"),
+         Place = if_else(Chamber == "Senate", paste(State, "Senate"), paste0(State, "-", District)),
+         Hover = paste0("<b>", Place, "</b><br>", Name_D, " (D): ", money(Raised_D), ", ", pct(Vote_Share, 1),
+                        "<br>", Name_R, " (R): ", money(Raised_R), ", ", pct(1 - Vote_Share, 1)))
+
+seat_colours <- c("Democratic incumbent" = "#2f6fc4", "Republican incumbent" = "#cf3e36", "Open seat" = "#e0a100")
+middle <- function(...) c(list(type = "line", line = list(color = "#0c1512", width = 1, dash = "dot")), list(...))
+plot_ly(two_party, x = ~Money_Share, y = ~Vote_Share, color = ~Seat, colors = seat_colours, symbol = ~Seat,
+        symbols = c("circle", "diamond", "square"), text = ~Hover, hoverinfo = "text",
+        type = "scatter", mode = "markers", marker = list(size = 8, opacity = 0.65), height = 520) %>%
+  layout(
+    xaxis = list(title = "Democrat's share of the money raised", tickformat = ".0%", range = c(-0.03, 1.03), zeroline = FALSE, fixedrange = TRUE),
+    yaxis = list(title = "Democrat's share of the vote", tickformat = ".0%", range = c(0.05, 1), zeroline = FALSE, fixedrange = TRUE),
+    shapes = list(middle(x0 = 0.5, x1 = 0.5, y0 = 0.05, y1 = 1), middle(x0 = 0, x1 = 1, y0 = 0.5, y1 = 0.5)),
+    annotations = list(
+      list(x = 0.02, y = 0.97, text = "Democrat won<br>with less money", showarrow = FALSE, xanchor = "left", yanchor = "top", align = "left"),
+      list(x = 0.98, y = 0.08, text = "Republican won<br>with less money", showarrow = FALSE, xanchor = "right", yanchor = "bottom", align = "right")),
+    legend = list(orientation = "h", x = 0, y = 1.02, yanchor = "bottom"), margin = list(l = 10, r = 10, t = 60),
+    paper_bgcolor = "rgba(0,0,0,0)", plot_bgcolor = "rgba(0,0,0,0)") %>%
+  config(displayModeBar = FALSE, responsive = TRUE)
+```
+
+```{r}
+d_less <- sum(two_party$Won_D & two_party$Money_Share < 0.5)
+r_less <- sum(two_party$Won_R & two_party$Money_Share > 0.5)
+simple <- lm(Vote_Share ~ Money_Share, two_party)
+with_seat <- lm(Vote_Share ~ Money_Share + Seat, two_party)
+points <- function(model) formatC(10 * coef(model)[["Money_Share"]], format = "f", digits = 1)
+```
+
+Each mark is one of the `r nrow(two_party)` House and Senate races with both a Democrat and a Republican. Tap one to see the candidates. More money and more votes clearly go together. Upsets ran mostly one way: `r r_less` Republicans won with less money than their Democratic opponent, against `r d_less` Democrats who did the same.
+
+Comparing races, a 10-point larger share of the money went with `r points(simple)` more points of the vote. Among races with the same kind of seat (Democratic incumbent, Republican incumbent or open), that falls to `r points(with_seat)` points. So part of what looks like the effect of money is really the effect of already holding the seat.
+
+## The most expensive losses
+
+```{r, fig.height=5.6}
+upsets <- races %>% filter(!Leader_Won) %>% slice_max(Leader_Money - Winner_Money, n = 10) %>%
+  mutate(across(c(Leader, Winner), ~ str_remove_all(str_extract(.x, "^[^,]+"), '"')),
+         Place = if_else(Chamber == "Senate", State, paste0(State, "-", District)),
+         Label = fct_reorder(paste0(Place, ": ", Leader, "\nlost to ", str_replace(Winner, "Tilllis", "Tillis")), Leader_Money))
+ggplot(upsets, aes(y = Label)) +
+  geom_segment(aes(x = Winner_Money, xend = Leader_Money, yend = Label), colour = grey, linewidth = 2) +
+  geom_point(aes(Winner_Money, colour = "Won"), size = 4.5) +
+  geom_point(aes(Leader_Money, colour = "Lost"), size = 4.5) +
+  scale_colour_manual(values = c(Lost = orange, Won = green), breaks = c("Lost", "Won")) +
+  scale_x_continuous(labels = label_dollar(scale = 1e-6, suffix = "M"), limits = c(0, NA)) +
+  labs(title = "They raised more and still lost", x = "Money raised", y = NULL, colour = NULL,
+       subtitle = "The 10 largest losing money leads")
+```
+
+`r upsets$Leader[which.max(upsets$Leader_Money)]` raised `r money(max(upsets$Leader_Money))` in the `r state.name[match(upsets$State[which.max(upsets$Leader_Money)], state.abb)]` Senate race, more than any other losing candidate for Congress, and still lost.
 
 ## Where the money came from
 
-```{r}
-conTotal <- cand_data$Total_Contribution 
+```{r, fig.height=4.6}
+# Everyone in the FEC summary file, including candidates who lost in primaries
+sources <- summary_file %>%
+  # A few people filed for two offices and appear twice with the same totals. Keep the office they ran for in November.
+  arrange(!Cand_Id %in% candidates$Finance_Id) %>%
+  filter(!(Total_Receipt > 0 & duplicated(paste(str_remove_all(Cand_Name, "[^A-Z]"), Total_Receipt)))) %>%
+  transmute(Office = recode(Cand_Office, H = "House", S = "Senate", P = "President"),
+            `Donors giving over $200` = Individual_Itemized_Contribution,
+            `Donors giving $200 or less` = Individual_Unitemized_Contribution,
+            `PACs and parties` = Other_Committee_Contribution + Party_Committee_Contribution,
+            `Candidate's own money` = Cand_Contribution + Cand_Loan,
+            `Transfers from linked committees` = Transfer_From_Other_Auth_Committee) %>%
+  pivot_longer(-Office, names_to = "Source", values_to = "Amount") %>%
+  group_by(Office, Source) %>% summarise(Amount = sum(Amount), .groups = "drop_last") %>%
+  mutate(Share = Amount / sum(Amount), Total = sum(Amount)) %>% ungroup() %>%
+  mutate(Source = factor(Source, c("Donors giving over $200", "Donors giving $200 or less", "PACs and parties", "Candidate's own money", "Transfers from linked committees")),
+         Office = factor(Office, c("House", "Senate", "President")))
+src <- function(office, source) filter(sources, Office == office, Source == source)
+self <- summary_file %>% filter(str_detect(Cand_Name, "^BLOOMBERG, MICHAEL|^STEYER, TOM")) %>% summarise(x = sum(Cand_Contribution + Cand_Loan)) %>% pull(x)
 
-fig1 <- cand_data %>% 
-  ggplot(aes(conTotal, Cand_State)) + geom_col(aes(fill = cand_data$Cand_State)) + scale_x_continuous(labels = scales::label_dollar(prefix = "$"))
-
-ggplotly(fig1)
-```
-```{r}
-cand_by_affiliation_Total_Receipt <- cand_data %>% 
-  group_by(Cand_Party_Affiliation) %>% 
-  filter(Total_Receipt > 0) %>% 
-  arrange(Total_Receipt)
-
-
-cand_by_affiliation_Total_Receipt <- data.frame(cand_by_affiliation_Total_Receipt$Cand_Party_Affiliation, cand_by_affiliation_Total_Receipt$Total_Receipt)
-
-arg_data <- aggregate(cand_by_affiliation_Total_Receipt$cand_by_affiliation_Total_Receipt.Total_Receipt,
-  list(Category = cand_by_affiliation_Total_Receipt$cand_by_affiliation_Total_Receipt.Cand_Party_Affiliation),
-  sum)
-
-arg_data <- arg_data %>% top_n(2)
-
-ggplot(arg_data, aes(x = Category, y = x)) +  geom_col(aes(fill = Category)) + scale_y_continuous(labels = scales::label_dollar(prefix = "$", suffix = ""))
-```
-
-
-```{r}
-# Assuming 'cand_data' is your data frame and it has been loaded into your R session
-distinct_parties <- cand_data %>%
-  select(Cand_Party_Affiliation) %>%  # Select the column of interest
-  distinct() %>%                      # Get distinct/unique entries
-  arrange(Cand_Party_Affiliation)     # Optional: arrange them alphabetically
-
-# To view the distinct party affiliations
-print(distinct_parties)
+ggplot(sources, aes(Share, fct_rev(Office), fill = fct_rev(Source))) +
+  geom_col(width = 0.62) +
+  geom_text(aes(label = if_else(Share >= 0.09, pct(Share), "")), position = position_stack(vjust = 0.5), colour = "white", fontface = "bold", size = 3.9) +
+  scale_fill_manual(values = c("Donors giving over $200" = purple, "Donors giving $200 or less" = "#0b76ad", "PACs and parties" = green, "Candidate's own money" = orange, "Transfers from linked committees" = "#6d767c"),
+                    breaks = levels(sources$Source)) +
+  scale_x_continuous(labels = label_percent()) +
+  guides(fill = guide_legend(ncol = 1)) +
+  labs(title = "Each office is funded differently", x = "Share of money from these sources", y = NULL, fill = NULL,
+       subtitle = "All 2020 candidates, including primaries") +
+  theme(panel.grid.major.y = element_blank())
 ```
 
+House candidates relied on PACs and parties for `r pct(src("House", "PACs and parties")$Share)` of this money, compared with `r pct(src("Senate", "PACs and parties")$Share)` for the Senate. In the presidential race, `r pct(src("President", "Candidate's own money")$Share)` was the candidates' own money. Almost all of that came from two people, Michael Bloomberg and Tom Steyer, who put in `r label_dollar(scale = 1e-9, accuracy = 0.01, suffix = " billion")(self)` between them. Neither won the nomination. Transfers are mostly money raised jointly with party committees. One small-party candidate's report of $50 million of his own money looks like a filing error. It is left in as filed.
 
-```{r}
-receipt_data <- cand_data %>%
-    group_by(Cand_Party_Affiliation) %>%
-    summarize(Total_Receipt = sum(Total_Receipt, na.rm = TRUE)) %>%
-    filter(Total_Receipt > 0) %>%  
-    ggplot(aes(x = Cand_Party_Affiliation, y = Total_Receipt, fill = Cand_Party_Affiliation)) +
-    geom_bar(stat = "identity") +
-    scale_fill_viridis(discrete = TRUE, option = "D") +
-    scale_y_log10(labels = label_dollar(scale = 1)) +
-    labs(x = "Party Affiliation",
-         y = "Log of Total Receipts (Dollars)",
-         title = "Total Receipts by Party Affiliation") +
-    theme_minimal() +
-    theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
-
-plotly_receipt_data <- ggplotly(receipt_data)
-plotly_receipt_data
+```{r, fig.height=4.9}
+by_state <- contested %>% bind_rows(filter(candidates, !Contested)) %>%
+  group_by(State, Chamber) %>% summarise(Raised = sum(Raised), .groups = "drop_last") %>%
+  mutate(Total = sum(Raised)) %>% ungroup()
+top_states <- by_state %>% distinct(State, Total) %>% slice_max(Total, n = 12)
+by_state %>% filter(State %in% top_states$State) %>%
+  ggplot(aes(Raised, fct_reorder(state.name[match(State, state.abb)], Total), fill = Chamber)) +
+  geom_col(width = 0.7) +
+  geom_text(data = top_states, aes(Total, state.name[match(State, state.abb)], label = label_dollar(scale = 1e-6, accuracy = 1, suffix = "M")(Total)), inherit.aes = FALSE, hjust = -0.12, size = 3.7) +
+  scale_fill_manual(values = c(House = purple, Senate = green)) +
+  scale_x_continuous(labels = label_dollar(scale = 1e-6, suffix = "M"), breaks = c(0, 2e8, 4e8), expand = expansion(c(0, 0.2))) +
+  labs(title = "Georgia drew the most money", x = "Raised by candidates on the November ballot", y = NULL, fill = NULL,
+       subtitle = "By where candidates ran, not where donors live") +
+  theme(panel.grid.major.y = element_blank())
 ```
 
-```{r}
-Congressional_data <- cand_data %>% 
-  group_by(Cand_Office) %>% 
-  filter(Cand_Office != "P") %>% 
-  arrange(Total_Contribution)
+Georgia held two Senate elections in 2020, and both went to runoffs in January 2021.
 
-Congressional_data <- aggregate(Congressional_data$Total_Contribution,
-  list(Category = Congressional_data$Cand_Office ),
-  sum)
-
-president_data <- cand_data %>% 
-  group_by(Cand_Office) %>% 
-  filter(Cand_Office == "P") %>% 
-  arrange(Total_Contribution)
-```
-
+## Conclusion
 
 ```{r}
-Congressional_data %>% ggplot(aes(x = x, y = Category)) + geom_col(aes(fill = Category)) + scale_x_continuous(label = scales::label_dollar(prefix = "$"))
+tibble(`Way to pick the winner` = c("Pick whoever raised more", "Pick the incumbent. If there is none, pick whoever raised more"),
+       `Races called correctly` = c(sum(races$Leader_Won), round(incumbent_rule * nrow(races))),
+       Accuracy = c(pct(money_rule, 1), pct(incumbent_rule, 1))) %>%
+  knitr::kable(align = "lrr")
 ```
 
+- **Money and winning go together.** The candidate who raised more won `r pct(money_rule)` of contested races.
+- **Incumbency was the better guide.** Incumbents won `r sum(incumbent_races$Winner_Incumbent)` of the `r nrow(incumbent_races)` contested races they ran in (`r pct(mean(incumbent_races$Winner_Incumbent))`), including most of those where they were outraised.
+- **Open seats were harder to call.** With no incumbent running, the candidate who raised more lost `r sit("Open seat")$Races - sit("Open seat")$Leader_Wins` of `r sit("Open seat")$Races` races.
+- **This does not prove that money wins elections.** Donors also give to candidates who already look likely to win, and these figures leave out spending by outside groups such as super PACs.
 
-```{r}
-fig1 <- cand_data %>%
-    group_by(Cand_State) %>%
-    summarise(Total_Contribution = sum(Total_Contribution)) %>%
-    filter(Total_Contribution > 0) %>%  # Filtering out zeros
-    ggplot(aes(x = Cand_State, y = Total_Contribution, fill = Cand_State)) +
-    geom_bar(stat = "identity") +
-    scale_fill_viridis(discrete = TRUE, option = "D") +  # Using viridis for discrete color mapping
-    scale_y_log10(labels = scales::label_dollar(scale = 1)) +  # Formatting y-axis as dollar values
-    theme_minimal() +
-    labs(title = "Total Contributions by State",
-         y = "Log of Total Contributions (Dollars)",
-         x = "State") +
-    theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))  # Vertical x-axis labels
+## How the data was checked
 
-# Convert to Plotly interactive plot
-plotly_fig1 <- ggplotly(fig1)
-plotly_fig1
-
-```
-
-
+- **Sources.** [Candidate summaries and the all-candidates file](https://www.fec.gov/data/browse-data/?tab=bulk-data) for 2019 to 2020, plus the FEC's official [Federal Elections 2020](https://www.fec.gov/introduction-campaign-finance/election-results-and-voting-information/federal-elections-2020/) results. The two finance files agree on all `r comma(nrow(shared))` candidates they share.
+- **Every race is counted once.** There are `r n_distinct(candidates$Race)` races: 435 House seats, 6 non-voting delegates and 35 Senate seats, each with exactly one winner. The `r n_distinct(candidates$Race) - nrow(races)` races with only one candidate listed are left out of the comparisons.
+- **Mismatched records were fixed.** `r length(other_id)` candidates had their money filed under a different FEC ID from the one in the results file. Senator Gary Peters, for example, showed $23,615 instead of `r money(finance$Raised[finance$Finance_Id == "S4MI00355"][1])`.
+- **One figure comes from elsewhere.** Byron Donalds (FL-19) is missing from both finance files, so his totals come from [ProPublica's copy of his FEC filings](https://projects.propublica.org/itemizer/committee/C00733329/2020).
+- **Missing records count as $0.** That applies to `r sum(candidates$No_Record)` losing candidates with no finance record.
+- **Spending gives the same answer.** The candidate who spent the most won `r pct(rate(by_spending))` of races (House `r pct(rate(filter(by_spending, Chamber == "House")))`, Senate `r pct(rate(filter(by_spending, Chamber == "Senate")))`). OpenSecrets reported [89.2% for the House and 71.9% for the Senate](https://truthout.org/articles/top-campaign-spenders-won-88-percent-of-2020-races/) soon after the election.
+- **Money raised** means total receipts through December 31, 2020, including loans and transfers. For Senate candidates it covers only the last two years of a six-year term.
